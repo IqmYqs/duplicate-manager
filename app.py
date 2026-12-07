@@ -13,6 +13,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QTreeWidget, QTreeWidgetItem, QLabel, QMessageBox,
     QProgressBar, QAbstractItemView, QHeaderView, QInputDialog, QMenu)
+from PySide6.QtWidgets import QTabWidget
 CHUNK = 1024 * 1024
 
 def fmt_size(n):
@@ -98,6 +99,46 @@ class Scanner(QThread):
         self.completed.emit(groups if not self.cancelled else [],
                             name_groups if not self.cancelled else [], errors)
 
+class FolderCompare(QThread):
+    completed = Signal(object, object)
+    progress = Signal(int, int)
+
+    def __init__(self, left, right):
+        super().__init__()
+        self.left, self.right = left, right
+        self.cancelled = False
+
+    def run(self):
+        errors = []
+        def collect(root):
+            files = {}
+            for folder, _, names in os.walk(root, onerror=lambda e: errors.append(str(e)), followlinks=False):
+                if self.cancelled: break
+                for name in names:
+                    path = os.path.join(folder, name)
+                    try:
+                        if not os.path.islink(path) and os.path.isfile(path):
+                            files[os.path.relpath(path, root)] = path
+                    except OSError as e:
+                        errors.append(f'{path}: {e}')
+            return files
+        left, right = collect(self.left), collect(self.right)
+        rows = []
+        paths = sorted(set(left) | set(right), key=str.casefold)
+        for i, rel in enumerate(paths, 1):
+            if self.cancelled: break
+            a, b = left.get(rel), right.get(rel)
+            if not a: rows.append((rel, 'มีเฉพาะโฟลเดอร์ขวา', '', b))
+            elif not b: rows.append((rel, 'มีเฉพาะโฟลเดอร์ซ้าย', a, ''))
+            else:
+                try:
+                    if os.path.getsize(a) != os.path.getsize(b) or digest(a) != digest(b):
+                        rows.append((rel, 'เนื้อหาไม่เท่ากัน', a, b))
+                except OSError as e:
+                    errors.append(f'{rel}: {e}')
+            self.progress.emit(i, len(paths))
+        self.completed.emit(rows if not self.cancelled else [], errors)
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -107,7 +148,12 @@ class Window(QMainWindow):
         self.worker = None
         central = QWidget()
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
+        outer = QVBoxLayout(central)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        dup_page = QWidget()
+        self.tabs.addTab(dup_page, 'เช็ค dup')
+        layout = QVBoxLayout(dup_page)
         top = QHBoxLayout()
         self.folder_label = QLabel('ยังไม่ได้เลือกโฟลเดอร์')
         choose = QPushButton('เลือกโฟลเดอร์')
@@ -153,6 +199,78 @@ class Window(QMainWindow):
             actions.addWidget(b)
         layout.addLayout(actions)
         self.setStyleSheet('QWidget { font-size: 13px; } QPushButton { padding: 8px 12px; }')
+        self.build_compare_tab()
+
+    def build_compare_tab(self):
+        page = QWidget()
+        self.tabs.addTab(page, 'เช็ค dif')
+        layout = QVBoxLayout(page)
+        self.compare_roots = ['', '']
+        self.compare_labels = []
+        folder_columns = QHBoxLayout()
+        for i, label in enumerate(('โฟลเดอร์ซ้าย', 'โฟลเดอร์ขวา')):
+            column = QVBoxLayout()
+            button = QPushButton(f'เลือก{label}')
+            display = QLabel('ยังไม่ได้เลือกโฟลเดอร์')
+            display.setWordWrap(True)
+            display.setMinimumHeight(38)
+            button.clicked.connect(lambda checked=False, idx=i: self.choose_compare_folder(idx))
+            column.addWidget(button)
+            column.addWidget(display)
+            folder_columns.addLayout(column, 1)
+            self.compare_labels.append(display)
+        layout.addLayout(folder_columns)
+        controls = QHBoxLayout()
+        self.compare_btn = QPushButton('เปรียบเทียบ')
+        self.compare_btn.clicked.connect(self.compare_folders)
+        self.compare_stop = QPushButton('หยุด')
+        self.compare_stop.setEnabled(False)
+        self.compare_stop.clicked.connect(lambda: setattr(self.compare_worker, 'cancelled', True) if self.compare_worker else None)
+        controls.addWidget(self.compare_btn); controls.addWidget(self.compare_stop)
+        layout.addLayout(controls)
+        self.compare_tree = QTreeWidget()
+        self.compare_tree.setHeaderLabels(['ไฟล์', 'ผลการเปรียบเทียบ', 'ตำแหน่งโฟลเดอร์ซ้าย', 'ตำแหน่งโฟลเดอร์ขวา'])
+        compare_header = self.compare_tree.header()
+        compare_header.setSectionsMovable(True)
+        compare_header.setStretchLastSection(False)
+        for column in range(4):
+            compare_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate((520, 220, 360, 360)):
+            compare_header.resizeSection(column, width)
+        layout.addWidget(self.compare_tree)
+        self.compare_progress = QProgressBar(); layout.addWidget(self.compare_progress)
+        self.compare_status = QLabel('เปรียบเทียบตามชื่อและตำแหน่งไฟล์ พร้อมตรวจเนื้อหาด้วย SHA-256')
+        layout.addWidget(self.compare_status)
+
+    def choose_compare_folder(self, index):
+        path = QFileDialog.getExistingDirectory(self, 'เลือกโฟลเดอร์')
+        if path:
+            self.compare_roots[index] = path
+            self.compare_labels[index].setText(path)
+
+    def compare_folders(self):
+        if not all(self.compare_roots):
+            QMessageBox.information(self, 'เลือกโฟลเดอร์', 'กรุณาเลือกโฟลเดอร์ทั้งสองก่อน')
+            return
+        if os.path.normcase(os.path.abspath(self.compare_roots[0])) == os.path.normcase(os.path.abspath(self.compare_roots[1])):
+            QMessageBox.information(self, 'เลือกโฟลเดอร์', 'กรุณาเลือกคนละโฟลเดอร์')
+            return
+        if hasattr(self, 'compare_worker') and self.compare_worker.isRunning(): return
+        self.compare_tree.clear(); self.compare_progress.setValue(0)
+        self.compare_btn.setEnabled(False); self.compare_stop.setEnabled(True)
+        self.compare_worker = FolderCompare(*self.compare_roots)
+        self.compare_worker.progress.connect(lambda done, total: self.compare_progress.setValue(round(100 * done / total) if total else 100))
+        self.compare_worker.completed.connect(self.show_compare_results)
+        self.compare_worker.finished.connect(lambda: (self.compare_btn.setEnabled(True), self.compare_stop.setEnabled(False)))
+        self.compare_worker.start()
+
+    def show_compare_results(self, rows, errors):
+        for rel, status, left, right in rows:
+            QTreeWidgetItem(self.compare_tree, [rel, status, left, right])
+        self.compare_progress.setValue(100)
+        self.compare_status.setText(f'พบไฟล์ที่แตกต่าง {len(rows):,} รายการ (ไฟล์เหมือนกันไม่แสดง) • ข้อผิดพลาด {len(errors):,} รายการ')
+        if errors:
+            QMessageBox.warning(self, 'อ่านไฟล์บางรายการไม่ได้', '\n'.join(errors[:12]))
 
     def choose_folder(self):
         path = QFileDialog.getExistingDirectory(self, 'เลือกโฟลเดอร์')
@@ -427,7 +545,8 @@ class Window(QMainWindow):
             self.status.setText('ข้อมูลเปลี่ยนแปลงแล้ว กรุณาสแกนใหม่')
         if errors:
             result_message += '\n\n' + '\n'.join(errors[:10])
-        QMessageBox.information(self, 'ผลการดำเนินการ', result_message)
+        if action != 'delete':
+            QMessageBox.information(self, 'ผลการดำเนินการ', result_message)
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)

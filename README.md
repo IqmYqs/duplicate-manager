@@ -34,3 +34,6 @@ Double-click `build_exe.bat`. Output: `dist\DuplicateFileManager.exe`.
 - If destination lies inside scanned root, copied files may appear in subsequent scans.
 - Files are rehashed before each action, but concurrent file modifications can still occur; use on stable files and back up important data.
 - Actions run on the UI thread, so large operations may temporarily freeze the window. This is a starter desktop app, not a transactional filesystem manager.
+
+## Compare folders
+Open the **???? dif** tab, choose two folders, and click Compare. Files are matched by relative path and checked by size and SHA-256. The results list files present in only one folder and files with different content; identical files are omitted.
